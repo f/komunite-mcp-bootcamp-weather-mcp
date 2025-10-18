@@ -14,13 +14,21 @@ db.pragma('foreign_keys = ON');
 
 // Initialize database schema
 function initDatabase() {
-  // Create users table
+  // Create users table with OAuth support
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
-      auth_token TEXT UNIQUE NOT NULL,
+      github_id TEXT UNIQUE,
+      github_username TEXT,
+      github_email TEXT,
       name TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      avatar_url TEXT,
+      access_token TEXT,
+      refresh_token TEXT,
+      token_expires_at DATETIME,
+      auth_token TEXT UNIQUE,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
 
@@ -54,6 +62,49 @@ export function createUser(name = 'Default User') {
 export function getUserByToken(authToken) {
   const stmt = db.prepare('SELECT * FROM users WHERE auth_token = ?');
   return stmt.get(authToken);
+}
+
+// OAuth user management functions
+export function upsertOAuthUser(githubId, userData) {
+  const userId = randomUUID();
+  
+  const stmt = db.prepare(`
+    INSERT INTO users (id, github_id, github_username, github_email, name, avatar_url, access_token, refresh_token, token_expires_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(github_id) 
+    DO UPDATE SET 
+      github_username = excluded.github_username,
+      github_email = excluded.github_email,
+      name = excluded.name,
+      avatar_url = excluded.avatar_url,
+      access_token = excluded.access_token,
+      refresh_token = excluded.refresh_token,
+      token_expires_at = excluded.token_expires_at,
+      updated_at = CURRENT_TIMESTAMP
+    RETURNING *
+  `);
+  
+  return stmt.get(
+    userId,
+    githubId,
+    userData.username,
+    userData.email,
+    userData.name,
+    userData.avatar_url,
+    userData.access_token,
+    userData.refresh_token,
+    userData.token_expires_at
+  );
+}
+
+export function getUserByAccessToken(accessToken) {
+  const stmt = db.prepare('SELECT * FROM users WHERE access_token = ?');
+  return stmt.get(accessToken);
+}
+
+export function getUserByGithubId(githubId) {
+  const stmt = db.prepare('SELECT * FROM users WHERE github_id = ?');
+  return stmt.get(githubId);
 }
 
 // Location management functions

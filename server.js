@@ -5,7 +5,7 @@ import express from 'express';
 import cors from 'cors';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { authenticateRequest } from './auth.js';
+import { authenticateRequest, handleGitHubCallback, getGitHubAuthUrl } from './auth.js';
 import {
   addLocation,
   getUserLocations,
@@ -13,6 +13,10 @@ import {
   deleteLocation,
   deleteAllLocations,
 } from './database.js';
+import crypto from 'node:crypto';
+import dotenv from 'dotenv';
+
+dotenv.config();
 
 // Helper function to convert WMO weather codes to descriptions
 function getWeatherDescription(code) {
@@ -142,6 +146,546 @@ async function main() {
   // Health check endpoint
   app.get('/health', (req, res) => {
     res.json({ status: 'ok', server: 'weather-mcp-server' });
+  });
+
+  // OAuth 2.0 Authorization Server Metadata (RFC 8414)
+  // This describes the OAuth capabilities of this server
+  // We're proxying to GitHub OAuth through our own endpoints
+  app.get('/.well-known/oauth-authorization-server', (req, res) => {
+    const baseUrl = `http://127.0.0.1:${PORT}`;
+    
+    res.json({
+      // Required fields per RFC 8414
+      issuer: baseUrl,
+      authorization_endpoint: `${baseUrl}/oauth/authorize`,
+      token_endpoint: `${baseUrl}/oauth/token`,
+      response_types_supported: ['code'],
+      
+      // Optional but recommended fields
+      grant_types_supported: ['authorization_code'],
+      token_endpoint_auth_methods_supported: ['none'], // Public client (no client secret needed)
+      scopes_supported: ['read:user', 'user:email'],
+      service_documentation: `${baseUrl}/docs`,
+      
+      // PKCE support (RFC 7636) - required for public clients
+      code_challenge_methods_supported: ['S256', 'plain'],
+      
+      // Token revocation (RFC 7009)
+      revocation_endpoint: `${baseUrl}/oauth/revoke`,
+      
+      // Dynamic Client Registration (RFC 7591)
+      registration_endpoint: `${baseUrl}/oauth/register`,
+    });
+  });
+
+  // OAuth 2.0 Protected Resource Metadata (RFC 9728)
+  // This is specifically for MCP servers acting as resource servers
+  app.get('/.well-known/oauth-protected-resource', (req, res) => {
+    const baseUrl = `http://127.0.0.1:${PORT}`;
+    
+    res.json({
+      resource: baseUrl,
+      authorization_servers: [baseUrl],
+      bearer_methods_supported: ['header'],
+      resource_signing_alg_values_supported: [],
+      resource_documentation: `${baseUrl}/docs`,
+      scopes_supported: ['read:user', 'user:email'],
+    });
+  });
+
+  // OAuth state storage (in production, use Redis or similar)
+  const oauthStates = new Map();
+  
+  // Registered OAuth clients storage (in production, use database)
+  const registeredClients = new Map();
+  
+  // PKCE challenge storage (maps authorization code to code_challenge)
+  const pkceChallenges = new Map();
+
+  // OAuth Dynamic Client Registration endpoint (RFC 7591)
+  app.post('/oauth/register', express.json(), (req, res) => {
+    try {
+      const { redirect_uris, client_name, client_uri, logo_uri, scope } = req.body;
+
+      // Validate redirect_uris (required per RFC 7591)
+      if (!redirect_uris || !Array.isArray(redirect_uris) || redirect_uris.length === 0) {
+        return res.status(400).json({
+          error: 'invalid_redirect_uri',
+          error_description: 'redirect_uris is required and must be a non-empty array',
+        });
+      }
+
+      // Generate client_id (we don't need client_secret for public clients)
+      const client_id = `mcp_${randomUUID()}`;
+      const client_id_issued_at = Math.floor(Date.now() / 1000);
+
+      // Store the registered client
+      const clientInfo = {
+        client_id,
+        client_id_issued_at,
+        redirect_uris,
+        client_name: client_name || 'MCP Client',
+        client_uri,
+        logo_uri,
+        scope: scope || 'read:user user:email',
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none', // Public client
+      };
+
+      registeredClients.set(client_id, clientInfo);
+
+      console.log('[OAUTH] Client registered:', client_id, client_name || 'MCP Client');
+
+      // Return client credentials per RFC 7591
+      res.status(201).json(clientInfo);
+    } catch (error) {
+      console.error('[OAUTH] Registration error:', error);
+      res.status(500).json({
+        error: 'server_error',
+        error_description: error.message,
+      });
+    }
+  });
+
+  // OAuth authorization endpoint - proxies to GitHub OAuth
+  // This is the standard OAuth 2.0 authorization endpoint that MCP clients will use
+  app.get('/oauth/authorize', (req, res) => {
+    try {
+      const { response_type, client_id, redirect_uri, scope, state, code_challenge, code_challenge_method } = req.query;
+      
+      // Validate parameters
+      if (response_type !== 'code') {
+        return res.status(400).json({
+          error: 'unsupported_response_type',
+          error_description: 'Only "code" response type is supported',
+        });
+      }
+
+      // Validate client_id and redirect_uri if client is registered
+      // Since we're proxying to GitHub, we accept unregistered clients too
+      if (client_id && registeredClients.has(client_id)) {
+        const client = registeredClients.get(client_id);
+        
+        // Validate redirect_uri matches registered client
+        if (redirect_uri && !client.redirect_uris.includes(redirect_uri)) {
+          return res.status(400).json({
+            error: 'invalid_redirect_uri',
+            error_description: 'redirect_uri does not match registered URIs',
+          });
+        }
+        
+        console.log('[OAUTH] Using registered client:', client_id);
+      } else if (client_id) {
+        console.log('[OAUTH] Unregistered client_id, allowing for GitHub proxy:', client_id);
+      }
+
+      // Store the client's state and redirect_uri for callback
+      const internalState = crypto.randomBytes(32).toString('hex');
+      oauthStates.set(internalState, {
+        created: Date.now(),
+        expires: Date.now() + 10 * 60 * 1000, // 10 minutes
+        clientState: state,
+        clientRedirectUri: redirect_uri,
+        clientId: client_id,
+        codeChallenge: code_challenge,
+        codeChallengeMethod: code_challenge_method || 'plain',
+      });
+
+      // Clean up expired states
+      for (const [key, value] of oauthStates.entries()) {
+        if (value.expires < Date.now()) {
+          oauthStates.delete(key);
+        }
+      }
+
+      // Build GitHub authorization URL with our server's client ID
+      const githubAuthUrl = getGitHubAuthUrl(internalState);
+      
+      console.log('[OAUTH] Authorization request from client, redirecting to GitHub');
+      console.log(`[OAUTH] Client redirect_uri: ${redirect_uri}`);
+      
+      res.redirect(githubAuthUrl);
+    } catch (error) {
+      console.error('[OAUTH] Authorization error:', error);
+      res.status(500).json({
+        error: 'server_error',
+        error_description: error.message,
+      });
+    }
+  });
+
+  // OAuth token revocation endpoint (RFC 7009)
+  app.post('/oauth/revoke', express.urlencoded({ extended: true }), express.json(), async (req, res) => {
+    try {
+      const { token, token_type_hint } = req.body;
+
+      if (!token) {
+        return res.status(400).json({
+          error: 'invalid_request',
+          error_description: 'Missing token parameter',
+        });
+      }
+
+      console.log('[OAUTH] Token revocation request');
+
+      // In our implementation, we don't actually store tokens server-side
+      // (they're GitHub tokens), so we just acknowledge the revocation
+      // In a production system, you'd:
+      // 1. Invalidate the token in your database
+      // 2. Optionally revoke it with GitHub
+      
+      // For now, we'll just return success
+      res.status(200).send(''); // RFC 7009 specifies empty response on success
+      console.log('[OAUTH] Token revocation successful');
+    } catch (error) {
+      console.error('[OAUTH] Revocation error:', error);
+      res.status(500).json({
+        error: 'server_error',
+        error_description: error.message,
+      });
+    }
+  });
+
+  // OAuth token endpoint - exchanges authorization code for access token
+  // Note: OAuth 2.0 token requests use application/x-www-form-urlencoded
+  app.post('/oauth/token', express.urlencoded({ extended: true }), express.json(), async (req, res) => {
+    try {
+      const { grant_type, code, redirect_uri, client_id, code_verifier } = req.body;
+      
+      console.log('[OAUTH] Token request received:', { grant_type, client_id, has_code: !!code, has_verifier: !!code_verifier });
+
+      if (grant_type !== 'authorization_code') {
+        return res.status(400).json({
+          error: 'unsupported_grant_type',
+          error_description: 'Only "authorization_code" grant type is supported',
+        });
+      }
+
+      if (!code) {
+        return res.status(400).json({
+          error: 'invalid_request',
+          error_description: 'Missing authorization code',
+        });
+      }
+
+      console.log('[OAUTH] Token exchange request');
+
+      // Verify PKCE if code_challenge was provided
+      const pkceData = pkceChallenges.get(code);
+      if (pkceData) {
+        // Check expiration
+        if (pkceData.expires < Date.now()) {
+          pkceChallenges.delete(code);
+          return res.status(400).json({
+            error: 'invalid_grant',
+            error_description: 'Authorization code expired',
+          });
+        }
+
+        // Verify code_verifier
+        if (!code_verifier) {
+          return res.status(400).json({
+            error: 'invalid_request',
+            error_description: 'code_verifier is required for PKCE',
+          });
+        }
+
+        // Compute challenge from verifier
+        let computedChallenge;
+        if (pkceData.codeChallengeMethod === 'S256') {
+          // SHA-256 hash of code_verifier, base64url encoded
+          const hash = crypto.createHash('sha256').update(code_verifier).digest();
+          computedChallenge = hash.toString('base64url');
+        } else {
+          // plain method
+          computedChallenge = code_verifier;
+        }
+
+        // Verify challenge matches
+        if (computedChallenge !== pkceData.codeChallenge) {
+          pkceChallenges.delete(code);
+          return res.status(400).json({
+            error: 'invalid_grant',
+            error_description: 'Code verifier does not match code challenge',
+          });
+        }
+
+        // PKCE verification successful, clean up
+        pkceChallenges.delete(code);
+        console.log('[OAUTH] PKCE verification successful');
+      }
+
+      // Exchange code with GitHub (using our server's credentials)
+      const result = await handleGitHubCallback(code);
+
+      // Return access token to client
+      res.json({
+        access_token: result.access_token,
+        token_type: 'Bearer',
+        scope: 'read:user user:email',
+      });
+
+      console.log('[OAUTH] Token issued successfully');
+    } catch (error) {
+      console.error('[OAUTH] Token exchange error:', error);
+      res.status(500).json({
+        error: 'server_error',
+        error_description: error.message,
+      });
+    }
+  });
+
+  // OAuth login endpoint - initiates GitHub OAuth flow (for manual/browser flow)
+  app.get('/oauth/login', (req, res) => {
+    try {
+      // Generate random state for CSRF protection
+      const state = crypto.randomBytes(32).toString('hex');
+      
+      // Store state with expiration (5 minutes)
+      oauthStates.set(state, {
+        created: Date.now(),
+        expires: Date.now() + 5 * 60 * 1000,
+      });
+      
+      // Clean up expired states
+      for (const [key, value] of oauthStates.entries()) {
+        if (value.expires < Date.now()) {
+          oauthStates.delete(key);
+        }
+      }
+      
+      const authUrl = getGitHubAuthUrl(state);
+      
+      console.log('[OAUTH] Login initiated, redirecting to GitHub');
+      res.redirect(authUrl);
+    } catch (error) {
+      console.error('[OAUTH] Login error:', error);
+      res.status(500).json({
+        error: 'OAuth initialization failed',
+        message: error.message,
+      });
+    }
+  });
+
+  // OAuth callback endpoint - handles GitHub OAuth callback
+  app.get('/oauth/callback', async (req, res) => {
+    try {
+      const { code, state } = req.query;
+
+      if (!code) {
+        return res.status(400).json({
+          error: 'Missing authorization code',
+          message: 'No authorization code provided by GitHub',
+        });
+      }
+
+      // Verify state to prevent CSRF attacks
+      if (!state || !oauthStates.has(state)) {
+        return res.status(400).json({
+          error: 'Invalid state parameter',
+          message: 'State verification failed. Please try again.',
+        });
+      }
+
+      const stateData = oauthStates.get(state);
+      if (stateData.expires < Date.now()) {
+        oauthStates.delete(state);
+        return res.status(400).json({
+          error: 'Expired state',
+          message: 'OAuth flow expired. Please try again.',
+        });
+      }
+
+      // Delete used state
+      oauthStates.delete(state);
+
+      console.log('[OAUTH] Processing callback with code');
+
+      // Check if this is an automatic OAuth flow (from /oauth/authorize)
+      if (stateData.clientRedirectUri) {
+        // This is from Claude Desktop or another OAuth client
+        
+        // Store PKCE challenge with the authorization code for later verification
+        if (stateData.codeChallenge) {
+          pkceChallenges.set(code, {
+            codeChallenge: stateData.codeChallenge,
+            codeChallengeMethod: stateData.codeChallengeMethod,
+            expires: Date.now() + 10 * 60 * 1000, // 10 minutes
+          });
+        }
+        
+        // Redirect back to the client with the authorization code
+        const redirectUrl = new URL(stateData.clientRedirectUri);
+        redirectUrl.searchParams.set('code', code);
+        if (stateData.clientState) {
+          redirectUrl.searchParams.set('state', stateData.clientState);
+        }
+        
+        console.log('[OAUTH] Redirecting back to client:', redirectUrl.toString());
+        return res.redirect(redirectUrl.toString());
+      }
+
+      // This is a manual browser flow (from /oauth/login)
+      // Exchange code for access token and create/update user
+      const result = await handleGitHubCallback(code);
+
+      // Return HTML page with access token
+      res.send(`
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <title>OAuth Success</title>
+          <style>
+            body {
+              font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+              display: flex;
+              justify-content: center;
+              align-items: center;
+              min-height: 100vh;
+              margin: 0;
+              background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            }
+            .container {
+              background: white;
+              padding: 2rem;
+              border-radius: 12px;
+              box-shadow: 0 10px 40px rgba(0,0,0,0.2);
+              max-width: 600px;
+              width: 90%;
+            }
+            h1 {
+              color: #333;
+              margin-top: 0;
+            }
+            .success {
+              color: #10b981;
+              font-size: 3rem;
+              margin: 0;
+            }
+            .user-info {
+              margin: 1.5rem 0;
+              padding: 1rem;
+              background: #f3f4f6;
+              border-radius: 8px;
+            }
+            .token-box {
+              background: #1f2937;
+              color: #10b981;
+              padding: 1rem;
+              border-radius: 8px;
+              font-family: 'Courier New', monospace;
+              word-break: break-all;
+              margin: 1rem 0;
+              position: relative;
+            }
+            .copy-btn {
+              position: absolute;
+              top: 0.5rem;
+              right: 0.5rem;
+              background: #10b981;
+              color: white;
+              border: none;
+              padding: 0.5rem 1rem;
+              border-radius: 6px;
+              cursor: pointer;
+              font-size: 0.875rem;
+            }
+            .copy-btn:hover {
+              background: #059669;
+            }
+            .info {
+              color: #6b7280;
+              font-size: 0.875rem;
+              margin-top: 1rem;
+            }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="success">✅</div>
+            <h1>Authentication Successful!</h1>
+            <div class="user-info">
+              <strong>Welcome, ${result.user.name}!</strong><br>
+              Username: @${result.user.username}<br>
+              Email: ${result.user.email || 'Not provided'}
+            </div>
+            <p><strong>Your Access Token:</strong></p>
+            <div class="token-box">
+              <button class="copy-btn" onclick="copyToken()">Copy</button>
+              <code id="token">${result.access_token}</code>
+            </div>
+            <p class="info">
+              💡 Use this token in the Authorization header as: <code>Bearer ${result.access_token}</code>
+            </p>
+            <p class="info">
+              You can now close this window and use the token to make authenticated requests to the MCP server.
+            </p>
+          </div>
+          <script>
+            function copyToken() {
+              const token = document.getElementById('token').textContent;
+              navigator.clipboard.writeText(token).then(() => {
+                const btn = document.querySelector('.copy-btn');
+                btn.textContent = 'Copied!';
+                setTimeout(() => {
+                  btn.textContent = 'Copy';
+                }, 2000);
+              });
+            }
+          </script>
+        </body>
+        </html>
+      `);
+
+      console.log('[OAUTH] User authenticated successfully:', result.user.username);
+    } catch (error) {
+      console.error('[OAUTH] Callback error:', error);
+      res.status(500).send(`
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <title>OAuth Error</title>
+          <style>
+            body {
+              font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+              display: flex;
+              justify-content: center;
+              align-items: center;
+              min-height: 100vh;
+              margin: 0;
+              background: #fee;
+            }
+            .container {
+              background: white;
+              padding: 2rem;
+              border-radius: 12px;
+              box-shadow: 0 10px 40px rgba(0,0,0,0.2);
+              max-width: 500px;
+            }
+            h1 { color: #dc2626; }
+            .error { color: #dc2626; font-size: 3rem; margin: 0; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="error">❌</div>
+            <h1>Authentication Failed</h1>
+            <p>${error.message}</p>
+            <p><a href="/oauth/login">Try again</a></p>
+          </div>
+        </body>
+        </html>
+      `);
+    }
+  });
+
+  // Get current user info endpoint (protected)
+  app.get('/oauth/me', authenticateRequest, (req, res) => {
+    res.json({
+      success: true,
+      user: req.user,
+    });
   });
 
   // Map to store transports by session ID
@@ -387,6 +931,45 @@ async function main() {
         }
       );
 
+      // Tool: Get current user info
+      sessionServer.tool(
+        'get_user_info',
+        'Get information about the currently logged-in user (GitHub profile)',
+        {},
+        async () => {
+          console.log(`[TOOL] get_user_info called`);
+          const user = sessionUsers[transport.sessionId];
+          
+          if (!user) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: 'Error: User not authenticated',
+                },
+              ],
+              isError: true,
+            };
+          }
+          
+          const userInfo = `👤 User Profile:
+- Name: ${user.name || 'N/A'}
+- GitHub Username: @${user.username || 'N/A'}
+- Email: ${user.email || 'Not provided'}
+- Avatar: ${user.avatar_url || 'N/A'}
+- User ID: ${user.id}`;
+          
+          return {
+            content: [
+              {
+                type: 'text',
+                text: userInfo,
+              },
+            ],
+          };
+        }
+      );
+
       await sessionServer.connect(transport);
     } else {
       // Invalid request
@@ -444,11 +1027,34 @@ async function main() {
 
   app.listen(PORT, '127.0.0.1', () => {
     console.log('='.repeat(60));
-    console.log('Weather MCP Server Started');
+    console.log('Weather MCP Server Started (OAuth Enabled)');
     console.log('='.repeat(60));
     console.log(`Server: http://127.0.0.1:${PORT}`);
     console.log(`MCP endpoint: http://127.0.0.1:${PORT}${MCP_ENDPOINT}`);
     console.log(`Health check: http://127.0.0.1:${PORT}/health`);
+    console.log('');
+    console.log('OAuth Endpoints:');
+    console.log(`  Metadata: http://127.0.0.1:${PORT}/.well-known/oauth-authorization-server`);
+    console.log(`  Protected Resource: http://127.0.0.1:${PORT}/.well-known/oauth-protected-resource`);
+    console.log(`  Registration: http://127.0.0.1:${PORT}/oauth/register`);
+    console.log(`  Authorize: http://127.0.0.1:${PORT}/oauth/authorize`);
+    console.log(`  Token: http://127.0.0.1:${PORT}/oauth/token`);
+    console.log(`  Revoke: http://127.0.0.1:${PORT}/oauth/revoke`);
+    console.log(`  Login (Manual): http://127.0.0.1:${PORT}/oauth/login`);
+    console.log(`  Callback: http://127.0.0.1:${PORT}/oauth/callback`);
+    console.log(`  User Info: http://127.0.0.1:${PORT}/oauth/me`);
+    console.log('='.repeat(60));
+    console.log('💡 OAuth Features:');
+    console.log('   ✅ Dynamic Client Registration (RFC 7591)');
+    console.log('   ✅ PKCE with S256 (RFC 7636)');
+    console.log('   ✅ Automatic OAuth Discovery');
+    console.log('   ✅ GitHub OAuth Proxy');
+    console.log('');
+    console.log('💡 For Manual Authentication:');
+    console.log(`   1. Visit http://127.0.0.1:${PORT}/oauth/login`);
+    console.log('   2. Authorize with GitHub');
+    console.log('   3. Copy your access token');
+    console.log('   4. Use it in Authorization header: Bearer <token>');
     console.log('='.repeat(60));
     console.log('Waiting for connections...');
     console.log('');
